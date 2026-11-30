@@ -197,7 +197,6 @@ def get_reminder(category: str | None = None) -> dict[str, Any]:
         resp = client.messages.create(
             model=MODEL,
             max_tokens=300,
-            temperature=1.0,
             messages=[{"role": "user", "content": prompt}],
         )
     except Exception as exc:  # noqa: BLE001 - surface it to the caller, not just the logs
