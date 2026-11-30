@@ -1,0 +1,245 @@
+"""
+Brian's Dashboard AI - a tiny custom MCP server.
+
+Exposes tools that read Brian's personal life-log data and call the
+Anthropic API live, on demand, to generate fresh content for Brian's
+Dashboard (a Claude Dashboard-type Artifact). The Dashboard artifact
+can't call the Anthropic API directly from inside its own sandbox, but
+it CAN call a connector's tools - that's what this server is for.
+
+Current tools:
+  - get_reminder: surfaces one genuinely interesting, possibly-forgotten
+    memory from a fresh random sample of Brian's life-log entries.
+
+Add more tools here over time (e.g. a live Thoughts Q&A tool) the same
+way: write a function, decorate it with @mcp.tool(...), redeploy.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import logging
+import os
+import random
+from pathlib import Path
+from typing import Any
+
+from anthropic import Anthropic
+from mcp.server.mcpserver import MCPServer
+from starlette.applications import Starlette
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
+from starlette.responses import PlainTextResponse
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("brians-dashboard-mcp")
+
+DATA_DIR = Path(__file__).parent / "data"
+
+# Cheapest/fastest current model as of Nov 2026. If Anthropic ships a newer
+# Haiku later, update this (or just set CLAUDE_MODEL in Render's env vars
+# instead of touching code).
+DEFAULT_MODEL = "claude-haiku-4-5-20251001"
+MODEL = os.environ.get("CLAUDE_MODEL", DEFAULT_MODEL)
+
+# Shared secret Brian sets both here (Render env var) and in claude.ai's
+# custom-connector setup (as the connector's bearer token). Keeps randoms
+# on the internet from finding the URL and burning his API credits.
+AUTH_TOKEN = os.environ.get("MCP_AUTH_TOKEN")
+
+SAMPLE_SIZE = 30
+# A handful of entries (the old 2017/2018 "Daily Journal" docs sometimes
+# have full essay-length days) run into the thousands of characters. Cap
+# what goes into the prompt so one long entry can't blow up token usage -
+# the model only needs enough of it to judge whether it's interesting.
+SNIPPET_CHAR_CAP = 500
+VALID_CATEGORIES = [
+    "Family & Friends",
+    "Travel & Places",
+    "Funny & Random",
+    "Milestones & Firsts",
+    "Work & Career",
+    "Nights Out & Social",
+]
+
+# The Anthropic() constructor reads ANTHROPIC_API_KEY from the environment
+# automatically - set that in Render, never hardcode it here.
+_anthropic_client: Anthropic | None = None
+
+
+def _get_anthropic_client() -> Anthropic:
+    global _anthropic_client
+    if _anthropic_client is None:
+        _anthropic_client = Anthropic()
+    return _anthropic_client
+
+
+def _load_rows() -> list[dict[str, str]]:
+    """Flatten life_days.csv and month_highlights.csv into one pool of
+    dated text snippets. Keep this dumb and literal - no filtering for
+    "interesting", that's the model's job at generation time, not ours
+    at load time (the whole point is a fresh random sample each call)."""
+    rows: list[dict[str, str]] = []
+
+    life_days_path = DATA_DIR / "life_days.csv"
+    if life_days_path.exists():
+        with life_days_path.open(newline="", encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                text = (r.get("text") or "").strip()
+                if not text:
+                    continue
+                day = (r.get("day") or "").strip()
+                try:
+                    month_num = int(r["month_num"])
+                except (KeyError, ValueError):
+                    continue
+                if day:
+                    date = f"{r['year']}-{month_num:02d}-{int(day):02d}"
+                    kind = "day"
+                else:
+                    date = f"{r['year']}-{month_num:02d}"
+                    kind = "month-recap"
+                rows.append({"date": date, "text": text, "kind": kind})
+    else:
+        log.warning("missing %s", life_days_path)
+
+    mh_path = DATA_DIR / "month_highlights.csv"
+    if mh_path.exists():
+        with mh_path.open(newline="", encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                text = (r.get("summary") or "").strip() or (r.get("top_event") or "").strip()
+                if not text:
+                    continue
+                try:
+                    month_num = int(r["month_num"])
+                except (KeyError, ValueError):
+                    continue
+                date = f"{r['year']}-{month_num:02d}"
+                rows.append({"date": date, "text": text, "kind": "month-highlight"})
+    else:
+        log.warning("missing %s", mh_path)
+
+    return rows
+
+
+_ALL_ROWS = _load_rows()
+log.info("loaded %d candidate life-log rows", len(_ALL_ROWS))
+
+
+def _truncate(text: str, cap: int = SNIPPET_CHAR_CAP) -> str:
+    text = " ".join(text.split())  # collapse newlines/whitespace for a one-line snippet
+    if len(text) <= cap:
+        return text
+    return text[:cap].rsplit(" ", 1)[0] + " […]"
+
+
+def _build_prompt(sample: list[dict[str, str]], category: str | None) -> str:
+    snippets = "\n".join(f"- [{r['date']}] {_truncate(r['text'])}" for r in sample)
+
+    steer = ""
+    if category:
+        steer = (
+            f' Lean toward something in the spirit of "{category}" if a good fit '
+            "exists in the sample below, but pick whatever is genuinely most "
+            "interesting if nothing fits that well."
+        )
+
+    return f"""Below is a random sample of {len(sample)} raw entries from Brian's personal day-by-day life log, spanning 2017-2026. Each line is one dated entry, in Brian's own shorthand notes (fragments, names, imperfect grammar - that's normal, it's a personal diary, not polished writing).
+
+Pick exactly ONE entry that reads as a genuinely interesting, funny, or meaningful moment he might not have thought about in a while - a family gathering, a funny story, a trip, a milestone, a callback to a recurring person or place. Skip anything purely routine (a plain workday, errands, logistics) unless it's phrased memorably.{steer}
+
+Respond with ONLY a JSON object, no other text before or after it, in exactly this shape:
+{{"date": "<the entry's date exactly as given>", "title": "<a punchy 3-7 word title you write>", "blurb": "<1-2 sentences in second person ('You...'/'Your...'), paraphrasing the raw entry into something readable while keeping every specific name, place and detail it contains - never invent anything the entry doesn't imply>", "category": "<one of: {', '.join(VALID_CATEGORIES)}>"}}
+
+Entries:
+{snippets}"""
+
+
+def _parse_model_json(raw: str) -> dict[str, Any]:
+    raw = raw.strip()
+    if raw.startswith("```"):
+        raw = raw.strip("`")
+        if raw[:4].lower() == "json":
+            raw = raw[4:]
+        raw = raw.strip()
+    return json.loads(raw)
+
+
+mcp = MCPServer(
+    name="brians-dashboard-ai",
+    title="Brian's Dashboard AI",
+    instructions=(
+        "Tools that read Brian's personal life-log data and generate fresh, "
+        "on-demand content with Claude for Brian's Dashboard."
+    ),
+)
+
+
+@mcp.tool(
+    description=(
+        "Scan a fresh random sample of Brian's day-by-day and monthly life-log "
+        "entries (2017-2026) and surface ONE genuinely interesting, possibly-"
+        "forgotten memory: a funny story, a family gathering, a trip, a "
+        "milestone. Optionally steer toward a category. Runs a real Claude "
+        "call every time - nothing is pre-written or cached."
+    )
+)
+def get_reminder(category: str | None = None) -> dict[str, Any]:
+    if not _ALL_ROWS:
+        return {"error": "no life-log data is bundled with this server"}
+
+    sample = random.sample(_ALL_ROWS, k=min(SAMPLE_SIZE, len(_ALL_ROWS)))
+    prompt = _build_prompt(sample, category)
+
+    client = _get_anthropic_client()
+    resp = client.messages.create(
+        model=MODEL,
+        max_tokens=300,
+        temperature=1.0,
+        messages=[{"role": "user", "content": prompt}],
+    )
+    raw_text = "".join(
+        block.text for block in resp.content if getattr(block, "type", None) == "text"
+    )
+
+    try:
+        result = _parse_model_json(raw_text)
+    except json.JSONDecodeError:
+        log.warning("model output wasn't valid JSON: %r", raw_text)
+        return {"error": "the model's response wasn't valid JSON", "raw": raw_text}
+
+    return result
+
+
+class BearerAuthMiddleware(BaseHTTPMiddleware):
+    """Simple shared-secret gate. Not OAuth, not fancy - just enough that
+    this isn't a wide-open public endpoint burning Brian's API credits."""
+
+    async def dispatch(self, request: Request, call_next):
+        if AUTH_TOKEN:
+            header = request.headers.get("authorization", "")
+            if header != f"Bearer {AUTH_TOKEN}":
+                return PlainTextResponse("Unauthorized", status_code=401)
+        return await call_next(request)
+
+
+def build_app() -> Starlette:
+    app = mcp.streamable_http_app(host="0.0.0.0")
+    app.add_middleware(BearerAuthMiddleware)
+    return app
+
+
+app = build_app()
+
+if __name__ == "__main__":
+    import uvicorn
+
+    if not AUTH_TOKEN:
+        log.warning(
+            "MCP_AUTH_TOKEN is not set - this server will accept unauthenticated "
+            "requests from anyone who finds the URL. Set it before deploying."
+        )
+
+    port = int(os.environ.get("PORT", "8000"))
+    uvicorn.run(app, host="0.0.0.0", port=port)

@@ -1,0 +1,18 @@
+# Render "Blueprint" - lets Render set most of this up automatically
+# when you connect this repo (New -> Blueprint, point it at the repo).
+# You still set the two secret env vars yourself (see README) - this
+# file intentionally does NOT contain them.
+services:
+  - type: web
+    name: brians-dashboard-ai
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python server.py
+    envVars:
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: MCP_AUTH_TOKEN
+        sync: false
+      - key: CLAUDE_MODEL
+        value: claude-haiku-4-5-20251001
