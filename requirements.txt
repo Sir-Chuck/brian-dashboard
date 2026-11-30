@@ -1,4 +1,4 @@
 mcp==2.3.0
-anthropic>=0.40,<1
+anthropic>=2.0,<3
 starlette>=1.0,<2
 uvicorn[standard]>=0.30,<1

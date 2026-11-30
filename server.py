@@ -192,13 +192,24 @@ def get_reminder(category: str | None = None) -> dict[str, Any]:
     sample = random.sample(_ALL_ROWS, k=min(SAMPLE_SIZE, len(_ALL_ROWS)))
     prompt = _build_prompt(sample, category)
 
-    client = _get_anthropic_client()
-    resp = client.messages.create(
-        model=MODEL,
-        max_tokens=300,
-        temperature=1.0,
-        messages=[{"role": "user", "content": prompt}],
-    )
+    try:
+        client = _get_anthropic_client()
+        resp = client.messages.create(
+            model=MODEL,
+            max_tokens=300,
+            temperature=1.0,
+            messages=[{"role": "user", "content": prompt}],
+        )
+    except Exception as exc:  # noqa: BLE001 - surface it to the caller, not just the logs
+        log.exception("Anthropic API call failed")
+        return {
+            "error": (
+                "the call to Claude's API failed - check ANTHROPIC_API_KEY is set "
+                "correctly in Render and that the account has credit"
+            ),
+            "detail": f"{type(exc).__name__}: {exc}",
+        }
+
     raw_text = "".join(
         block.text for block in resp.content if getattr(block, "type", None) == "text"
     )
