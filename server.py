@@ -10,6 +10,10 @@ it CAN call a connector's tools - that's what this server is for.
 Current tools:
   - get_reminder: surfaces one genuinely interesting, possibly-forgotten
     memory from a fresh random sample of Brian's life-log entries.
+  - generate_counterpoint: reads one specific Writing essay or Thoughts
+    entry (the dashboard passes its full text in) and writes a fresh,
+    honest critique of it - a different angle, a counter-argument, or a
+    few holes poked in the reasoning.
 
 Add more tools here over time (e.g. a live Thoughts Q&A tool) the same
 way: write a function, decorate it with @mcp.tool(...), redeploy.
@@ -220,6 +224,64 @@ def get_reminder(category: str | None = None) -> dict[str, Any]:
         return {"error": "the model's response wasn't valid JSON", "raw": raw_text}
 
     return result
+
+
+COUNTERPOINT_TEXT_CHAR_CAP = 30000  # generous - even the longest essay (~4k words) fits
+
+
+def _build_counterpoint_prompt(category: str, title: str, date: str, text: str) -> str:
+    noun = "a Writing essay" if category == "writing" else "a Thoughts entry"
+    when = f" (written {date})" if date else ""
+    return f"""Below is {noun} Brian wrote, titled "{title}"{when}. Read it carefully, then write a genuine counterpoint: a sharp, specific critique, a different perspective, or 2-4 concrete holes in the reasoning or blind spots in what he wrote. Ground it in the SPECIFIC content and claims of this particular piece - never generic, never a pep talk, never sycophantic. Do not summarize the piece back to him; assume he already knows what he wrote. Write as a sharp, well-read friend pushing back in good faith - direct, concise, intellectually honest, willing to disagree. Plain prose only: no bullet points, no markdown headers, no bold. Aim for 150-250 words. End with one pointed, specific question that pushes him to address the strongest counter-argument or blind spot you raised.
+
+Respond with ONLY the counterpoint text itself - no preamble, no "Here's a counterpoint:", no JSON, just the prose.
+
+--- {title} ---
+{text}"""
+
+
+@mcp.tool(
+    description=(
+        "Read one specific Writing essay or Thoughts entry (its full text is "
+        "passed in) and write a fresh, honest counterpoint: a different angle, "
+        "a counter-argument, or a few holes poked in the reasoning. Runs a "
+        "real Claude call every time - nothing is pre-written or cached."
+    )
+)
+def generate_counterpoint(category: str, title: str, text: str, date: str | None = None) -> dict[str, Any]:
+    if category not in ("writing", "thoughts"):
+        return {"error": "category must be 'writing' or 'thoughts'"}
+    if not text or not text.strip():
+        return {"error": "no entry text was provided"}
+
+    clipped = text[:COUNTERPOINT_TEXT_CHAR_CAP]
+    prompt = _build_counterpoint_prompt(category, title or "Untitled", date or "", clipped)
+
+    try:
+        client = _get_anthropic_client()
+        resp = client.messages.create(
+            model=MODEL,
+            max_tokens=600,
+            messages=[{"role": "user", "content": prompt}],
+        )
+    except Exception as exc:  # noqa: BLE001 - surface it to the caller, not just the logs
+        log.exception("Anthropic API call failed")
+        return {
+            "error": (
+                "the call to Claude's API failed - check ANTHROPIC_API_KEY is set "
+                "correctly in Render and that the account has credit"
+            ),
+            "detail": f"{type(exc).__name__}: {exc}",
+        }
+
+    counterpoint = "".join(
+        block.text for block in resp.content if getattr(block, "type", None) == "text"
+    ).strip()
+
+    if not counterpoint:
+        return {"error": "the model returned an empty response"}
+
+    return {"counterpoint": counterpoint, "title": title, "category": category}
 
 
 class BearerAuthMiddleware(BaseHTTPMiddleware):
