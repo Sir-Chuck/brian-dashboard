@@ -14,6 +14,10 @@ Current tools:
     entry (the dashboard passes its full text in) and writes a fresh,
     honest critique of it - a different angle, a counter-argument, or a
     few holes poked in the reasoning.
+  - annotate_entry: reads one specific Writing essay or Thoughts entry and
+    returns several verbatim-quoted passages each paired with a short
+    margin-note comment, for the dashboard to render as inline annotations
+    over the original text instead of one flowing critique.
 
 Add more tools here over time (e.g. a live Thoughts Q&A tool) the same
 way: write a function, decorate it with @mcp.tool(...), redeploy.
@@ -282,6 +286,93 @@ def generate_counterpoint(category: str, title: str, text: str, date: str | None
         return {"error": "the model returned an empty response"}
 
     return {"counterpoint": counterpoint, "title": title, "category": category}
+
+
+ANNOTATE_MAX_TOKENS = 1200
+
+
+def _build_annotate_prompt(category: str, title: str, date: str, text: str) -> str:
+    noun = "a Writing essay" if category == "writing" else "a Thoughts entry"
+    when = f" (written {date})" if date else ""
+    return f"""Below is {noun} Brian wrote, titled "{title}"{when}. Read it carefully, then annotate it: pick 4-8 specific passages worth pushing back on, questioning, or noting something about - an assumption, a leap in logic, a claim worth testing, a place where he undersells something or contradicts himself elsewhere in the piece. Vary it - not every note needs to be a critique; a sharp observation or a question is fine too, but avoid generic praise or vague encouragement.
+
+For each passage, quote a short span EXACTLY as it appears in the text below - copied character-for-character, no paraphrasing, no ellipses, no fixing typos - a few words up to one sentence. Then write one direct, specific comment about it (1-2 sentences).
+
+Respond with ONLY a JSON object, no other text before or after it, in exactly this shape:
+{{"annotations": [{{"quote": "<verbatim span copied exactly from the text>", "comment": "<your note>"}}, ...]}}
+
+--- {title} ---
+{text}"""
+
+
+@mcp.tool(
+    description=(
+        "Read one specific Writing essay or Thoughts entry (its full text is "
+        "passed in) and annotate it: pick several specific passages, quoted "
+        "verbatim, and attach a short, sharp margin-note style comment to "
+        "each (a pushback, a question, a noticed assumption). Returns the "
+        "quotes and comments for the dashboard to render inline over the "
+        "original text. Runs a real Claude call every time - nothing is "
+        "pre-written or cached."
+    )
+)
+def annotate_entry(category: str, title: str, text: str, date: str | None = None) -> dict[str, Any]:
+    if category not in ("writing", "thoughts"):
+        return {"error": "category must be 'writing' or 'thoughts'"}
+    if not text or not text.strip():
+        return {"error": "no entry text was provided"}
+
+    clipped = text[:COUNTERPOINT_TEXT_CHAR_CAP]
+    prompt = _build_annotate_prompt(category, title or "Untitled", date or "", clipped)
+
+    try:
+        client = _get_anthropic_client()
+        resp = client.messages.create(
+            model=MODEL,
+            max_tokens=ANNOTATE_MAX_TOKENS,
+            messages=[{"role": "user", "content": prompt}],
+        )
+    except Exception as exc:  # noqa: BLE001 - surface it to the caller, not just the logs
+        log.exception("Anthropic API call failed")
+        return {
+            "error": (
+                "the call to Claude's API failed - check ANTHROPIC_API_KEY is set "
+                "correctly in Render and that the account has credit"
+            ),
+            "detail": f"{type(exc).__name__}: {exc}",
+        }
+
+    raw_text = "".join(
+        block.text for block in resp.content if getattr(block, "type", None) == "text"
+    )
+
+    try:
+        parsed = _parse_model_json(raw_text)
+    except json.JSONDecodeError:
+        log.warning("model output wasn't valid JSON: %r", raw_text)
+        return {"error": "the model's response wasn't valid JSON", "raw": raw_text}
+
+    raw_annotations = parsed.get("annotations") if isinstance(parsed, dict) else None
+    if not isinstance(raw_annotations, list):
+        return {"error": "the model's response wasn't shaped as expected"}
+
+    # Only keep annotations whose quote is an exact, verbatim substring of
+    # the real text -- that's what lets the dashboard anchor a highlight to
+    # it. Anything the model paraphrased or mangled gets dropped rather than
+    # shown as a comment floating nowhere.
+    clean: list[dict[str, str]] = []
+    for item in raw_annotations:
+        if not isinstance(item, dict):
+            continue
+        quote = str(item.get("quote") or "").strip()
+        comment = str(item.get("comment") or "").strip()
+        if quote and comment and quote in clipped:
+            clean.append({"quote": quote, "comment": comment})
+
+    if not clean:
+        return {"error": "couldn't anchor any annotations to the text"}
+
+    return {"annotations": clean, "title": title, "category": category}
 
 
 class BearerAuthMiddleware(BaseHTTPMiddleware):
