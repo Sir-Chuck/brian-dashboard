@@ -38,7 +38,8 @@ from mcp.server.mcpserver import MCPServer
 from starlette.applications import Starlette
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
-from starlette.responses import PlainTextResponse
+from starlette.responses import JSONResponse, PlainTextResponse
+from starlette.routing import Route
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("brians-dashboard-mcp")
@@ -387,8 +388,19 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 
+async def _debug_tools(request: Request) -> JSONResponse:
+    """Temporary self-check (same Bearer auth as everything else): lists
+    exactly what THIS running process thinks its own tools are, read
+    straight from the mcp registry in memory. Lets us tell apart "the
+    server itself never registered this tool" from "claude.ai's connector
+    layer just hasn't refreshed yet" - remove once that's settled."""
+    tools = await mcp.list_tools()
+    return JSONResponse({"tools": sorted(t.name for t in tools)})
+
+
 def build_app() -> Starlette:
     app = mcp.streamable_http_app(host="0.0.0.0")
+    app.router.routes.insert(0, Route("/debug/tools", _debug_tools, methods=["GET"]))
     app.add_middleware(BearerAuthMiddleware)
     return app
 
