@@ -528,7 +528,8 @@ def whats_wrong_with_me(
 
 UNPACK_TEXT_CHAR_CAP = 20000
 UNPACK_VOICE_SAMPLE_CHAR_CAP = 8000
-UNPACK_MAX_TOKENS = 700
+UNPACK_MAX_TOKENS = 1000  # bumped from 700: the verbatim-quote requirement makes replies longer,
+# and 700 was clipping them mid-sentence before they finished
 UNPACK_MAX_CONVERSATION_TURNS = 40  # guard against an ever-growing prompt in a very long session
 
 
