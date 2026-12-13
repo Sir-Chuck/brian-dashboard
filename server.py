@@ -18,16 +18,24 @@ Current tools:
     returns several verbatim-quoted passages each paired with a short
     margin-note comment, for the dashboard to render as inline annotations
     over the original text instead of one flowing critique.
-  - whats_wrong_with_me: given a random sample of Brian's Thoughts and
-    Writing entries, picks ONE that reflects a personal or external
-    struggle and writes a short answer to "What's wrong with me?" in a
-    lighthearted-therapist/thoughtful-friend voice.
-  - unpack: summarizes one Thought, Writing essay, or pasted article, then
-    offers a few different viewpoints/critiques/ways to go deeper, written
-    in a "future-Brian talking to present-Brian" voice calibrated from a
-    sample of his own writing - then continues as an open, multi-turn
-    conversation across later calls (the dashboard passes the growing
-    conversation back in each time; this server stays stateless).
+  - whats_wrong_with_me: either given a random sample of Brian's Thoughts
+    and Writing entries (and picks ONE that reflects a personal or
+    external struggle), or given one specific entry the dashboard already
+    picked (focus_entry) - either way, writes a short neutral summary of
+    the chosen entry first, then a short answer to "What's wrong with me?"
+    in a lighthearted-therapist/thoughtful-friend voice.
+  - unpack: summarizes one Thought, Writing essay, or pasted article -
+    grounded in short verbatim quotes from the actual text - then offers a
+    few different viewpoints/critiques/ways to go deeper, written in a
+    "future-Brian talking to present-Brian" voice calibrated from a sample
+    of his own writing - then continues as an open, multi-turn conversation
+    across later calls (the dashboard passes the growing conversation back
+    in each time; this server stays stateless).
+  - compile_unpack_post: given the original piece and the full Unpack
+    conversation that followed, synthesizes the whole thread into a single
+    standalone post written in Brian's own first-person voice - not a
+    transcript, a new write-up - for the dashboard to save as a new Writing
+    entry.
 
 Add more tools here over time (e.g. a live Thoughts Q&A tool) the same
 way: write a function, decorate it with @mcp.tool(...), redeploy.
@@ -387,10 +395,11 @@ def annotate_entry(category: str, title: str, text: str, date: str | None = None
 
 
 WWM_ENTRY_CHAR_CAP = 1500  # per-entry cap when sampling across many Thoughts/Writing entries
-WWM_MAX_TOKENS = 500
+WWM_FOCUS_CHAR_CAP = 12000  # a single hand-picked entry (focus_entry) can afford a much bigger cap
+WWM_MAX_TOKENS = 600
 
 
-def _build_wwm_prompt(entries: list[dict[str, str]]) -> str:
+def _build_wwm_prompt(entries: list[dict[str, str]], forced: bool) -> str:
     blocks = []
     for e in entries:
         src = "Writing" if e["source"] == "writing" else "Thoughts"
@@ -398,12 +407,29 @@ def _build_wwm_prompt(entries: list[dict[str, str]]) -> str:
         blocks.append(f'[{src}] "{e["title"]}"{when}\n{e["text"]}')
     joined = "\n\n---\n\n".join(blocks)
 
-    return f"""Below is a random sample of {len(entries)} entries from Brian's personal Thoughts and Writing archive. Each is labeled with its source (Writing or Thoughts), title, and date.
+    if forced:
+        intro = (
+            "Below is ONE entry from Brian's personal Thoughts/Writing archive, labeled with its "
+            "source, title, and date. Brian picked this one specifically for you to respond to - "
+            "don't pick a different one, just read it carefully."
+        )
+    else:
+        intro = (
+            f"Below is a random sample of {len(entries)} entries from Brian's personal Thoughts and "
+            "Writing archive. Each is labeled with its source (Writing or Thoughts), title, and date.\n\n"
+            "Pick exactly ONE entry that reflects a time Brian was genuinely grappling with something - "
+            "a personal struggle, an external frustration, self-doubt, a hard decision, grief, anxiety, "
+            "conflict."
+        )
 
-Pick exactly ONE entry that reflects a time Brian was genuinely grappling with something - a personal struggle, an external frustration, self-doubt, a hard decision, grief, anxiety, conflict. Then write a 150-220 word answer to the literal question "What's wrong with me?", in the voice of a warm, witty, lightly irreverent close friend who also happens to have real therapist-level insight: validating but never coddling, a little playful, concise. No clinical jargon or therapy-speak cliches ("it sounds like..."), no disclaimers, no bullet points. Address Brian directly as "you." Ground the answer specifically in the chosen entry's content (you may quote at most a short phrase) so it's clearly about something real he wrote, not generic advice.
+    return f"""{intro}
+
+First, write a short, neutral 1-2 sentence summary of that entry's actual content - what it's about, in plain terms. This is shown to Brian before your answer, as a reminder of what he's looking at, so make it useful on its own rather than vague.
+
+Then write a 150-220 word answer to the literal question "What's wrong with me?", in the voice of a warm, witty, lightly irreverent close friend who also happens to have real therapist-level insight: validating but never coddling, a little playful, concise. No clinical jargon or therapy-speak cliches ("it sounds like..."), no disclaimers, no bullet points. Address Brian directly as "you." Ground the answer specifically in the chosen entry's content (you may quote at most a short phrase) so it's clearly about something real he wrote, not generic advice.
 
 Respond with ONLY a JSON object, no other text before or after it, in exactly this shape:
-{{"title": "<the chosen entry's title>", "date": "<its date, or empty string if none>", "source": "<'writing' or 'thoughts'>", "answer": "<your answer text>"}}
+{{"title": "<the chosen entry's title>", "date": "<its date, or empty string if none>", "source": "<'writing' or 'thoughts'>", "summary": "<your 1-2 sentence summary>", "answer": "<your answer text>"}}
 
 Entries:
 {joined}"""
@@ -411,35 +437,55 @@ Entries:
 
 @mcp.tool(
     description=(
-        "Given a random sample of Brian's Thoughts and Writing entries (each "
-        "with source, title, date, text - the dashboard passes these in), pick "
-        "ONE that reflects a time Brian was grappling with something personal "
-        "or external, and write a short, warm, lightly funny answer to the "
-        "question 'What's wrong with me?' in a thoughtful-friend/lighthearted-"
+        "Either given a random sample of Brian's Thoughts and Writing entries "
+        "(each with source, title, date, text - the dashboard passes these in "
+        "as `entries`), in which case it picks ONE that reflects a time Brian "
+        "was grappling with something personal or external; or given one "
+        "specific entry the dashboard already picked (`focus_entry`, same "
+        "shape, singular), in which case it responds to exactly that one. "
+        "Either way, first writes a short neutral summary of the chosen "
+        "entry, then a short, warm, lightly funny answer to the question "
+        "'What's wrong with me?' in a thoughtful-friend/lighthearted-"
         "therapist voice, grounded in that entry's specific content. Runs a "
         "real Claude call every time - nothing is pre-written or cached."
     )
 )
-def whats_wrong_with_me(entries: list[dict[str, Any]]) -> dict[str, Any]:
+def whats_wrong_with_me(
+    entries: list[dict[str, Any]] | None = None, focus_entry: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    forced = False
     clean_entries: list[dict[str, str]] = []
-    for e in entries or []:
-        if not isinstance(e, dict):
-            continue
-        text = str(e.get("text") or "").strip()
-        if not text:
-            continue
-        clean_entries.append(
+
+    if isinstance(focus_entry, dict) and str(focus_entry.get("text") or "").strip():
+        forced = True
+        clean_entries = [
             {
-                "source": "writing" if e.get("source") == "writing" else "thoughts",
-                "title": str(e.get("title") or "Untitled"),
-                "date": str(e.get("date") or ""),
-                "text": text[:WWM_ENTRY_CHAR_CAP],
+                "source": "writing" if focus_entry.get("source") == "writing" else "thoughts",
+                "title": str(focus_entry.get("title") or "Untitled"),
+                "date": str(focus_entry.get("date") or ""),
+                "text": str(focus_entry.get("text"))[:WWM_FOCUS_CHAR_CAP],
             }
-        )
+        ]
+    else:
+        for e in entries or []:
+            if not isinstance(e, dict):
+                continue
+            text = str(e.get("text") or "").strip()
+            if not text:
+                continue
+            clean_entries.append(
+                {
+                    "source": "writing" if e.get("source") == "writing" else "thoughts",
+                    "title": str(e.get("title") or "Untitled"),
+                    "date": str(e.get("date") or ""),
+                    "text": text[:WWM_ENTRY_CHAR_CAP],
+                }
+            )
+
     if not clean_entries:
         return {"error": "no entries were provided"}
 
-    prompt = _build_wwm_prompt(clean_entries)
+    prompt = _build_wwm_prompt(clean_entries, forced)
 
     try:
         client = _get_anthropic_client()
@@ -475,6 +521,7 @@ def whats_wrong_with_me(entries: list[dict[str, Any]]) -> dict[str, Any]:
         "title": result.get("title", ""),
         "date": result.get("date", ""),
         "source": result.get("source", ""),
+        "summary": result.get("summary", ""),
         "answer": result.get("answer", ""),
     }
 
@@ -506,12 +553,19 @@ def _build_unpack_system_prompt(source_type: str, title: str, date: str, url: st
         "assistant, but a thoughtful, well-read version of Brian himself, reflecting the piece back at "
         "him in his own idiom, without literally impersonating him word-for-word."
         f"{voice_block}\n"
-        "On your FIRST reply: give a short, neutral summary of what the piece actually says, then 2-4 "
-        "distinct additional angles - different viewpoints, sharp critiques, counterarguments, or ways "
-        "to go deeper or add missing context. Be substantive and specific to this particular piece, "
-        "never generic or a listicle. End by inviting Brian to push back or ask something.\n\n"
+        "Ground what you say in the actual text, not generalizations about it: whenever you describe "
+        "what the piece says or argues, back it up with at least one short verbatim quote - copied "
+        "exactly, word for word, in quotation marks - rather than paraphrasing alone. This applies on "
+        "every reply, not just the first.\n\n"
+        "On your FIRST reply: give a short, neutral summary of what the piece actually says - anchored "
+        "in a direct quote or two - then 2-4 distinct additional angles - different viewpoints, sharp "
+        "critiques, counterarguments, or ways to go deeper or add missing context - each grounded in at "
+        "least one direct quote from the text where it's discussing something specific enough to quote. "
+        "Be substantive and specific to this particular piece, never generic or a listicle. End by "
+        "inviting Brian to push back or ask something.\n\n"
         "On every LATER reply: continue this same open conversation naturally, responding directly to "
-        "what Brian just said, staying grounded in the original piece and everything said so far.\n\n"
+        "what Brian just said, staying grounded in the original piece (quoting it again where relevant) "
+        "and everything said so far.\n\n"
         "Plain prose only - no markdown headers, no bullet points, no bold text."
     )
 
@@ -598,6 +652,125 @@ def unpack(
         return {"error": "the model returned an empty response"}
 
     return {"reply": reply}
+
+
+COMPILE_MAX_TOKENS = 1100
+
+
+def _build_compile_prompt(
+    source_type: str, title: str, date: str, url: str, voice_sample: str, text: str, conversation: list[dict[str, Any]]
+) -> str:
+    noun = {"thought": "a Thoughts entry", "writing": "a Writing essay", "article": "a news article"}.get(
+        source_type, "a piece of writing"
+    )
+    when = f", written {date}" if date else ""
+    source_line = f" (originally from {url})" if url else ""
+    voice_block = (
+        "\n\nHere is a sample of Brian's own writing, to calibrate how he actually thinks and talks:\n"
+        f"{voice_sample}\n"
+        if voice_sample
+        else ""
+    )
+
+    convo_lines = []
+    for turn in conversation or []:
+        if not isinstance(turn, dict):
+            continue
+        role = turn.get("role")
+        content = str(turn.get("content") or "").strip()
+        if role in ("user", "assistant") and content:
+            speaker = "Brian" if role == "user" else "Future-Brian"
+            convo_lines.append(f"{speaker}: {content}")
+    convo_text = "\n\n".join(convo_lines)
+
+    return (
+        f'Below is {noun} titled "{title}"{when}{source_line}, followed by a conversation Brian had '
+        'about it with "future-Brian" (a reflective version of himself unpacking the piece).'
+        f"{voice_block}\n\n"
+        f"--- The original piece ---\n{text}\n\n--- The conversation that followed ---\n{convo_text}\n\n"
+        "Now synthesize all of it - the original piece and everything said in the conversation - into "
+        "ONE standalone post, written entirely in Brian's own first-person voice, as if Brian himself "
+        "sat down afterward and wrote up what he'd worked out. This is NOT a transcript and never "
+        "addresses "
+        '"you" the way the conversation did - it\'s a new piece of writing in its own right, the kind '
+        "of thing that belongs alongside his other essays. Pull in the real substance that came up - "
+        "the angles, the pushback, anything Brian himself added or pushed back on in his own replies - "
+        "and resolve it into something coherent, not just a list of points. Plain prose, no markdown "
+        "headers, no bullet points, no bold text. Aim for 300-600 words depending on how much ground the "
+        "conversation actually covered.\n\n"
+        "Also write a short, punchy title for this new post (3-8 words, not the same as the original "
+        "piece's title, written the way Brian would title an essay).\n\n"
+        "Respond with ONLY a JSON object, no other text before or after it, in exactly this shape:\n"
+        '{"title": "<your title for the new post>", "body": "<the full post text>"}'
+    )
+
+
+@mcp.tool(
+    description=(
+        "Given the original piece and the full Unpack conversation that "
+        "followed (the dashboard passes both in, same shapes as `unpack`'s "
+        "own inputs, plus the full `conversation` array), synthesizes the "
+        "whole thread into a single standalone post written in Brian's own "
+        "first-person voice - not a transcript, a new write-up - with its "
+        "own title, for the dashboard to save as a new Writing entry. Runs a "
+        "real Claude call every time - nothing is pre-written or cached."
+    )
+)
+def compile_unpack_post(
+    source_type: str,
+    title: str,
+    text: str,
+    conversation: list[dict[str, Any]],
+    date: str | None = None,
+    url: str | None = None,
+    voice_sample: str | None = None,
+) -> dict[str, Any]:
+    if source_type not in ("thought", "writing", "article"):
+        return {"error": "source_type must be 'thought', 'writing', or 'article'"}
+    if not text or not text.strip():
+        return {"error": "no text was provided to compile"}
+    if not conversation:
+        return {"error": "no conversation was provided to compile"}
+
+    clipped_text = text[:UNPACK_TEXT_CHAR_CAP]
+    clipped_voice = (voice_sample or "")[:UNPACK_VOICE_SAMPLE_CHAR_CAP]
+    prompt = _build_compile_prompt(
+        source_type, title or "Untitled", date or "", url or "", clipped_voice, clipped_text, conversation
+    )
+
+    try:
+        client = _get_anthropic_client()
+        resp = client.messages.create(
+            model=MODEL,
+            max_tokens=COMPILE_MAX_TOKENS,
+            messages=[{"role": "user", "content": prompt}],
+        )
+    except Exception as exc:  # noqa: BLE001 - surface it to the caller, not just the logs
+        log.exception("Anthropic API call failed")
+        return {
+            "error": (
+                "the call to Claude's API failed - check ANTHROPIC_API_KEY is set "
+                "correctly in Render and that the account has credit"
+            ),
+            "detail": f"{type(exc).__name__}: {exc}",
+        }
+
+    raw_text = "".join(
+        block.text for block in resp.content if getattr(block, "type", None) == "text"
+    )
+
+    try:
+        result = _parse_model_json(raw_text)
+    except json.JSONDecodeError:
+        log.warning("model output wasn't valid JSON: %r", raw_text)
+        return {"error": "the model's response wasn't valid JSON", "raw": raw_text}
+
+    body = str(result.get("body") or "").strip() if isinstance(result, dict) else ""
+    post_title = str(result.get("title") or "").strip() if isinstance(result, dict) else ""
+    if not body or not post_title:
+        return {"error": "the model's response wasn't shaped as expected"}
+
+    return {"title": post_title, "body": body}
 
 
 class BearerAuthMiddleware(BaseHTTPMiddleware):
