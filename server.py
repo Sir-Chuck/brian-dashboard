@@ -18,6 +18,16 @@ Current tools:
     returns several verbatim-quoted passages each paired with a short
     margin-note comment, for the dashboard to render as inline annotations
     over the original text instead of one flowing critique.
+  - whats_wrong_with_me: given a random sample of Brian's Thoughts and
+    Writing entries, picks ONE that reflects a personal or external
+    struggle and writes a short answer to "What's wrong with me?" in a
+    lighthearted-therapist/thoughtful-friend voice.
+  - unpack: summarizes one Thought, Writing essay, or pasted article, then
+    offers a few different viewpoints/critiques/ways to go deeper, written
+    in a "future-Brian talking to present-Brian" voice calibrated from a
+    sample of his own writing - then continues as an open, multi-turn
+    conversation across later calls (the dashboard passes the growing
+    conversation back in each time; this server stays stateless).
 
 Add more tools here over time (e.g. a live Thoughts Q&A tool) the same
 way: write a function, decorate it with @mcp.tool(...), redeploy.
@@ -374,6 +384,220 @@ def annotate_entry(category: str, title: str, text: str, date: str | None = None
         return {"error": "couldn't anchor any annotations to the text"}
 
     return {"annotations": clean, "title": title, "category": category}
+
+
+WWM_ENTRY_CHAR_CAP = 1500  # per-entry cap when sampling across many Thoughts/Writing entries
+WWM_MAX_TOKENS = 500
+
+
+def _build_wwm_prompt(entries: list[dict[str, str]]) -> str:
+    blocks = []
+    for e in entries:
+        src = "Writing" if e["source"] == "writing" else "Thoughts"
+        when = f" ({e['date']})" if e["date"] else ""
+        blocks.append(f'[{src}] "{e["title"]}"{when}\n{e["text"]}')
+    joined = "\n\n---\n\n".join(blocks)
+
+    return f"""Below is a random sample of {len(entries)} entries from Brian's personal Thoughts and Writing archive. Each is labeled with its source (Writing or Thoughts), title, and date.
+
+Pick exactly ONE entry that reflects a time Brian was genuinely grappling with something - a personal struggle, an external frustration, self-doubt, a hard decision, grief, anxiety, conflict. Then write a 150-220 word answer to the literal question "What's wrong with me?", in the voice of a warm, witty, lightly irreverent close friend who also happens to have real therapist-level insight: validating but never coddling, a little playful, concise. No clinical jargon or therapy-speak cliches ("it sounds like..."), no disclaimers, no bullet points. Address Brian directly as "you." Ground the answer specifically in the chosen entry's content (you may quote at most a short phrase) so it's clearly about something real he wrote, not generic advice.
+
+Respond with ONLY a JSON object, no other text before or after it, in exactly this shape:
+{{"title": "<the chosen entry's title>", "date": "<its date, or empty string if none>", "source": "<'writing' or 'thoughts'>", "answer": "<your answer text>"}}
+
+Entries:
+{joined}"""
+
+
+@mcp.tool(
+    description=(
+        "Given a random sample of Brian's Thoughts and Writing entries (each "
+        "with source, title, date, text - the dashboard passes these in), pick "
+        "ONE that reflects a time Brian was grappling with something personal "
+        "or external, and write a short, warm, lightly funny answer to the "
+        "question 'What's wrong with me?' in a thoughtful-friend/lighthearted-"
+        "therapist voice, grounded in that entry's specific content. Runs a "
+        "real Claude call every time - nothing is pre-written or cached."
+    )
+)
+def whats_wrong_with_me(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    clean_entries: list[dict[str, str]] = []
+    for e in entries or []:
+        if not isinstance(e, dict):
+            continue
+        text = str(e.get("text") or "").strip()
+        if not text:
+            continue
+        clean_entries.append(
+            {
+                "source": "writing" if e.get("source") == "writing" else "thoughts",
+                "title": str(e.get("title") or "Untitled"),
+                "date": str(e.get("date") or ""),
+                "text": text[:WWM_ENTRY_CHAR_CAP],
+            }
+        )
+    if not clean_entries:
+        return {"error": "no entries were provided"}
+
+    prompt = _build_wwm_prompt(clean_entries)
+
+    try:
+        client = _get_anthropic_client()
+        resp = client.messages.create(
+            model=MODEL,
+            max_tokens=WWM_MAX_TOKENS,
+            messages=[{"role": "user", "content": prompt}],
+        )
+    except Exception as exc:  # noqa: BLE001 - surface it to the caller, not just the logs
+        log.exception("Anthropic API call failed")
+        return {
+            "error": (
+                "the call to Claude's API failed - check ANTHROPIC_API_KEY is set "
+                "correctly in Render and that the account has credit"
+            ),
+            "detail": f"{type(exc).__name__}: {exc}",
+        }
+
+    raw_text = "".join(
+        block.text for block in resp.content if getattr(block, "type", None) == "text"
+    )
+
+    try:
+        result = _parse_model_json(raw_text)
+    except json.JSONDecodeError:
+        log.warning("model output wasn't valid JSON: %r", raw_text)
+        return {"error": "the model's response wasn't valid JSON", "raw": raw_text}
+
+    if not isinstance(result, dict) or not str(result.get("answer") or "").strip():
+        return {"error": "the model's response wasn't shaped as expected"}
+
+    return {
+        "title": result.get("title", ""),
+        "date": result.get("date", ""),
+        "source": result.get("source", ""),
+        "answer": result.get("answer", ""),
+    }
+
+
+UNPACK_TEXT_CHAR_CAP = 20000
+UNPACK_VOICE_SAMPLE_CHAR_CAP = 8000
+UNPACK_MAX_TOKENS = 700
+UNPACK_MAX_CONVERSATION_TURNS = 40  # guard against an ever-growing prompt in a very long session
+
+
+def _build_unpack_system_prompt(source_type: str, title: str, date: str, url: str, voice_sample: str) -> str:
+    noun = {"thought": "a Thoughts entry", "writing": "a Writing essay", "article": "a news article"}.get(
+        source_type, "a piece of writing"
+    )
+    when = f", written {date}" if date else ""
+    source_line = f" (originally from {url})" if url else ""
+    voice_block = (
+        "\n\nHere is a sample of Brian's own writing, to calibrate how he actually thinks and talks - "
+        "vocabulary, rhythm, the kinds of things he tends to notice, question, or push back on. Use it "
+        "to calibrate voice only, never to invent facts about his life beyond what's given here:\n"
+        f"{voice_sample}\n"
+        if voice_sample
+        else ""
+    )
+
+    return (
+        f'You are having a running conversation with Brian about {noun} titled "{title}"{when}{source_line}.\n\n'
+        'Your voice in this conversation is "future-Brian talking to present-Brian" - not a neutral '
+        "assistant, but a thoughtful, well-read version of Brian himself, reflecting the piece back at "
+        "him in his own idiom, without literally impersonating him word-for-word."
+        f"{voice_block}\n"
+        "On your FIRST reply: give a short, neutral summary of what the piece actually says, then 2-4 "
+        "distinct additional angles - different viewpoints, sharp critiques, counterarguments, or ways "
+        "to go deeper or add missing context. Be substantive and specific to this particular piece, "
+        "never generic or a listicle. End by inviting Brian to push back or ask something.\n\n"
+        "On every LATER reply: continue this same open conversation naturally, responding directly to "
+        "what Brian just said, staying grounded in the original piece and everything said so far.\n\n"
+        "Plain prose only - no markdown headers, no bullet points, no bold text."
+    )
+
+
+def _build_unpack_messages(
+    text: str, conversation: list[dict[str, Any]], user_message: str | None
+) -> list[dict[str, str]]:
+    messages: list[dict[str, str]] = [{"role": "user", "content": f"Here's the piece to unpack:\n\n{text}"}]
+    for turn in conversation[-UNPACK_MAX_CONVERSATION_TURNS:]:
+        if not isinstance(turn, dict):
+            continue
+        role = turn.get("role")
+        content = str(turn.get("content") or "").strip()
+        if role in ("user", "assistant") and content:
+            messages.append({"role": role, "content": content})
+    if user_message and user_message.strip():
+        if messages[-1]["role"] == "user":
+            # Shouldn't normally happen (the dashboard only sends user_message once
+            # the conversation already ends on an assistant turn), but the API
+            # rejects two consecutive user turns - fold it into the last one
+            # rather than error out.
+            messages[-1]["content"] += f"\n\n{user_message.strip()}"
+        else:
+            messages.append({"role": "user", "content": user_message.strip()})
+    return messages
+
+
+@mcp.tool(
+    description=(
+        "Unpack one Thought, Writing essay, or pasted news article: summarize "
+        "it, then offer several different viewpoints, critiques, or ways to go "
+        "deeper - written in a 'future-Brian talking to present-Brian' voice, "
+        "calibrated from a sample of his own writing - and continue as an open "
+        "back-and-forth conversation across later calls (pass the growing "
+        "`conversation` array back each time; this server itself is stateless). "
+        "Runs a real Claude call every time - nothing is pre-written or cached."
+    )
+)
+def unpack(
+    source_type: str,
+    title: str,
+    text: str,
+    date: str | None = None,
+    url: str | None = None,
+    voice_sample: str | None = None,
+    conversation: list[dict[str, Any]] | None = None,
+    user_message: str | None = None,
+) -> dict[str, Any]:
+    if source_type not in ("thought", "writing", "article"):
+        return {"error": "source_type must be 'thought', 'writing', or 'article'"}
+    if not text or not text.strip():
+        return {"error": "no text was provided to unpack"}
+
+    clipped_text = text[:UNPACK_TEXT_CHAR_CAP]
+    clipped_voice = (voice_sample or "")[:UNPACK_VOICE_SAMPLE_CHAR_CAP]
+    system_prompt = _build_unpack_system_prompt(
+        source_type, title or "Untitled", date or "", url or "", clipped_voice
+    )
+    messages = _build_unpack_messages(clipped_text, conversation or [], user_message)
+
+    try:
+        client = _get_anthropic_client()
+        resp = client.messages.create(
+            model=MODEL,
+            max_tokens=UNPACK_MAX_TOKENS,
+            system=system_prompt,
+            messages=messages,
+        )
+    except Exception as exc:  # noqa: BLE001 - surface it to the caller, not just the logs
+        log.exception("Anthropic API call failed")
+        return {
+            "error": (
+                "the call to Claude's API failed - check ANTHROPIC_API_KEY is set "
+                "correctly in Render and that the account has credit"
+            ),
+            "detail": f"{type(exc).__name__}: {exc}",
+        }
+
+    reply = "".join(
+        block.text for block in resp.content if getattr(block, "type", None) == "text"
+    ).strip()
+
+    if not reply:
+        return {"error": "the model returned an empty response"}
+
+    return {"reply": reply}
 
 
 class BearerAuthMiddleware(BaseHTTPMiddleware):
