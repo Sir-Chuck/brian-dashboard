@@ -54,6 +54,7 @@ import json
 import logging
 import os
 import random
+import re
 from pathlib import Path
 from typing import Any
 
@@ -780,8 +781,49 @@ def compile_unpack_post(
     return {"title": post_title, "body": body}
 
 
-RECOMMEND_MAX_TOKENS = 1400
+RECOMMEND_MAX_TOKENS = 1700  # bumped from 1400 to cover the extra candidates asked for below
 RECOMMEND_HISTORY_ROW_CAP = 3000  # generous headroom over Brian's current ~1260-row history
+RECOMMEND_ASK_COUNT = 9  # ask for more than we need (6) - the server-side filter below drops some
+RECOMMEND_RETURN_COUNT = 6
+
+
+def _normalize_title(title: str) -> str:
+    """Loose title normalization for matching a recommendation against Brian's
+    own history - lowercase, drop parentheticals (years, disambiguators),
+    strip punctuation, collapse whitespace, drop a leading article. Good
+    enough to catch "Palm Springs" == "Palm Springs (2020)" without being so
+    aggressive it mismatches unrelated titles."""
+    t = title.lower()
+    t = re.sub(r"\([^)]*\)", " ", t)
+    t = re.sub(r"[^a-z0-9 ]", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    for article in ("the ", "a ", "an "):
+        if t.startswith(article):
+            t = t[len(article):]
+            break
+    return t
+
+
+def _history_title_variants(title: str) -> set[str]:
+    """Brian logs books as "Author - Title" - index both the full string and
+    just the part after the last " - " so a recommendation that names only
+    the title half (the normal way to refer to a book) still matches."""
+    variants = {_normalize_title(title)}
+    if " - " in title:
+        variants.add(_normalize_title(title.rsplit(" - ", 1)[1]))
+    return {v for v in variants if v}
+
+
+def _already_in_history(rec_title: str, history_variants: set[str]) -> bool:
+    norm = _normalize_title(rec_title)
+    if not norm:
+        return False
+    if norm in history_variants:
+        return True
+    # Catch a recommendation that's a close paraphrase or subset of a logged
+    # title (e.g. the model drops a subtitle) - only for reasonably long,
+    # specific strings so this doesn't false-positive on short common words.
+    return any(len(v) >= 6 and (v in norm or norm in v) for v in history_variants)
 
 
 def _build_recommend_prompt(
@@ -829,7 +871,7 @@ def _build_recommend_prompt(
 
 {history_block}
 
-Study this list closely for real patterns in his taste: which types, eras, tones, and subjects he rates highest; what he returns to often; what's conspicuously rare in the list even though it's popular elsewhere (a gap worth filling) versus what he's clearly already saturated on. Then recommend exactly 6 specific titles he has NOT already logged above (check carefully - don't recommend something that's already in the list, even under a slightly different title) that you're genuinely confident fit his taste, split across books, movies, and TV series unless a constraint below says otherwise.{constraint_block}
+Study this list closely for real patterns in his taste: which types, eras, tones, and subjects he rates highest; what he returns to often; what's conspicuously rare in the list even though it's popular elsewhere (a gap worth filling) versus what he's clearly already saturated on. Then recommend exactly {RECOMMEND_ASK_COUNT} specific titles he has NOT already logged above (check VERY carefully against every single line of the list - don't recommend something that's already there, even under a slightly different title, a subtitle left off, or a different season/format) that you're genuinely confident fit his taste, split across books, movies, and TV series unless a constraint below says otherwise.{constraint_block}
 
 For each one, give: the exact title (plus author/director/creator where that's natural to include), its type (Book, Movie, or Series), and 1-2 sentences on why it specifically fits him - grounded in an actual pattern you found in his history above, never a generic blurb that could apply to anyone.
 
@@ -928,7 +970,25 @@ def recommend_media(
     if not clean_recs:
         return {"error": "couldn't parse any recommendations from the model's response"}
 
-    return {"recommendations": clean_recs}
+    # The prompt tells the model not to recommend anything Brian's already
+    # logged, but asking nicely isn't a guarantee - cross-referencing a
+    # ~1000+ row list by eye is exactly the kind of thing a model can get
+    # wrong. Double-check every recommendation against the real history here
+    # in code, and drop any that match (that's what RECOMMEND_ASK_COUNT's
+    # buffer over RECOMMEND_RETURN_COUNT is for).
+    history_variants: set[str] = set()
+    for e in clean:
+        history_variants |= _history_title_variants(e["title"])
+
+    filtered_recs = [r for r in clean_recs if not _already_in_history(r["title"], history_variants)]
+    dropped = len(clean_recs) - len(filtered_recs)
+    if dropped:
+        log.info("recommend_media: dropped %d recommendation(s) already in Brian's history", dropped)
+
+    if not filtered_recs:
+        return {"error": "every recommendation the model returned was something you've already logged - try again"}
+
+    return {"recommendations": filtered_recs[:RECOMMEND_RETURN_COUNT]}
 
 
 class BearerAuthMiddleware(BaseHTTPMiddleware):
