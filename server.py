@@ -36,6 +36,12 @@ Current tools:
     standalone post written in Brian's own first-person voice - not a
     transcript, a new write-up - for the dashboard to save as a new Writing
     entry.
+  - recommend_media: given Brian's full consumption history (the dashboard
+    passes it in - every book/movie/TV series/podcast/album he's logged
+    finishing, with type, year, and his own rating), recommends new books,
+    movies and TV grounded in real patterns in his own ratings, with
+    optional filters (media type, genre, minimum rating, fiction vs
+    nonfiction, release year range).
 
 Add more tools here over time (e.g. a live Thoughts Q&A tool) the same
 way: write a function, decorate it with @mcp.tool(...), redeploy.
@@ -772,6 +778,157 @@ def compile_unpack_post(
         return {"error": "the model's response wasn't shaped as expected"}
 
     return {"title": post_title, "body": body}
+
+
+RECOMMEND_MAX_TOKENS = 1400
+RECOMMEND_HISTORY_ROW_CAP = 3000  # generous headroom over Brian's current ~1260-row history
+
+
+def _build_recommend_prompt(
+    entries: list[dict[str, Any]],
+    media_type: str | None,
+    genre: str | None,
+    min_rating: float | None,
+    fiction: str | None,
+    year_from: int | None,
+    year_to: int | None,
+) -> str:
+    lines = []
+    for e in entries:
+        bits = [e["title"], e["type"]] if e["type"] else [e["title"]]
+        if e.get("year"):
+            bits.append(str(e["year"]))
+        if e.get("rating") not in (None, ""):
+            bits.append(f"rated {e['rating']}/10")
+        lines.append("- " + " \u2014 ".join(bits))
+    history_block = "\n".join(lines)
+
+    asks = []
+    if media_type:
+        asks.append(f"only recommend {media_type}")
+    if fiction:
+        asks.append(f"for any books, stick to {fiction}")
+    if genre:
+        asks.append(f'lean toward this genre or vibe: "{genre}"')
+    if min_rating is not None:
+        asks.append(
+            f"only suggest things you're genuinely confident he'd personally rate at least "
+            f"{min_rating}/10, going by how he's rated similar things below"
+        )
+    if year_from or year_to:
+        lo = year_from if year_from else "the earliest"
+        hi = year_to if year_to else "the present"
+        asks.append(f"only recommend things originally published or released between {lo} and {hi}")
+    constraint_block = (
+        "\n\nApply these constraints, on top of everything above: " + "; ".join(asks) + "."
+        if asks
+        else ""
+    )
+
+    return f"""Below is Brian's complete personal consumption history: every book, movie, TV series, podcast, special and album he has logged finishing, with its type, the year he finished it, and the rating he personally gave it out of 10.
+
+{history_block}
+
+Study this list closely for real patterns in his taste: which types, eras, tones, and subjects he rates highest; what he returns to often; what's conspicuously rare in the list even though it's popular elsewhere (a gap worth filling) versus what he's clearly already saturated on. Then recommend exactly 6 specific titles he has NOT already logged above (check carefully - don't recommend something that's already in the list, even under a slightly different title) that you're genuinely confident fit his taste, split across books, movies, and TV series unless a constraint below says otherwise.{constraint_block}
+
+For each one, give: the exact title (plus author/director/creator where that's natural to include), its type (Book, Movie, or Series), and 1-2 sentences on why it specifically fits him - grounded in an actual pattern you found in his history above, never a generic blurb that could apply to anyone.
+
+Respond with ONLY a JSON object, no other text before or after it, in exactly this shape:
+{{"recommendations": [{{"title": "<title>", "type": "Book|Movie|Series", "why": "<1-2 sentences>"}}, ...]}}"""
+
+
+@mcp.tool(
+    description=(
+        "Given Brian's full consumption history (the dashboard passes it in as "
+        "`entries` - every book, movie, TV series, podcast and album he's logged "
+        "finishing, each with its type, year, and his own rating out of 10), "
+        "recommends 6 new titles - split across books, movies, and TV unless "
+        "narrowed by the optional filters - grounded in real patterns found in "
+        "his actual rating history, never anything already in the list. Optional "
+        "filters: media_type (e.g. 'books', 'movies', 'TV shows'), genre (free "
+        "text), min_rating (only suggest things he'd likely rate at least this "
+        "high), fiction ('fiction' or 'nonfiction', books only), year_from / "
+        "year_to (original release year range). Runs a real Claude call every "
+        "time - nothing is pre-written or cached."
+    )
+)
+def recommend_media(
+    entries: list[dict[str, Any]],
+    media_type: str | None = None,
+    genre: str | None = None,
+    min_rating: float | None = None,
+    fiction: str | None = None,
+    year_from: int | None = None,
+    year_to: int | None = None,
+) -> dict[str, Any]:
+    if not entries:
+        return {"error": "no consumption history was provided"}
+
+    clean: list[dict[str, Any]] = []
+    for e in entries[:RECOMMEND_HISTORY_ROW_CAP]:
+        if not isinstance(e, dict):
+            continue
+        title = str(e.get("title") or "").strip()
+        if not title:
+            continue
+        clean.append(
+            {
+                "title": title,
+                "type": str(e.get("type") or "").strip(),
+                "year": str(e.get("year") or "").strip(),
+                "rating": e.get("rating"),
+            }
+        )
+    if not clean:
+        return {"error": "no usable entries were provided"}
+
+    prompt = _build_recommend_prompt(clean, media_type, genre, min_rating, fiction, year_from, year_to)
+
+    try:
+        client = _get_anthropic_client()
+        resp = client.messages.create(
+            model=MODEL,
+            max_tokens=RECOMMEND_MAX_TOKENS,
+            messages=[{"role": "user", "content": prompt}],
+        )
+    except Exception as exc:  # noqa: BLE001 - surface it to the caller, not just the logs
+        log.exception("Anthropic API call failed")
+        return {
+            "error": (
+                "the call to Claude's API failed - check ANTHROPIC_API_KEY is set "
+                "correctly in Render and that the account has credit"
+            ),
+            "detail": f"{type(exc).__name__}: {exc}",
+        }
+
+    raw_text = "".join(
+        block.text for block in resp.content if getattr(block, "type", None) == "text"
+    )
+
+    try:
+        result = _parse_model_json(raw_text)
+    except json.JSONDecodeError:
+        log.warning("model output wasn't valid JSON: %r", raw_text)
+        return {"error": "the model's response wasn't valid JSON", "raw": raw_text}
+
+    raw_recs = result.get("recommendations") if isinstance(result, dict) else None
+    if not isinstance(raw_recs, list) or not raw_recs:
+        return {"error": "the model's response wasn't shaped as expected"}
+
+    clean_recs: list[dict[str, str]] = []
+    for item in raw_recs:
+        if not isinstance(item, dict):
+            continue
+        t = str(item.get("title") or "").strip()
+        ty = str(item.get("type") or "").strip()
+        why = str(item.get("why") or "").strip()
+        if t and why:
+            clean_recs.append({"title": t, "type": ty, "why": why})
+
+    if not clean_recs:
+        return {"error": "couldn't parse any recommendations from the model's response"}
+
+    return {"recommendations": clean_recs}
 
 
 class BearerAuthMiddleware(BaseHTTPMiddleware):
